@@ -106,6 +106,9 @@ def _analyze_board(board: list[tuple[int, str]]) -> dict:
         board_type = "タイプB（ミドル〜ロー・ドライ：落ち着いて判断）"
 
     runout_changes: list[str] = []
+    flush_completed_now = False
+    four_flush_board = max_suit_cnt >= 4
+
     if len(board) >= 4:
         prev_board = board[:-1]
         new_card = board[-1]
@@ -114,8 +117,10 @@ def _analyze_board(board: list[tuple[int, str]]) -> dict:
 
         if prev_suits[new_card[1]] == 2:
             runout_changes.append(f"フラッシュ完成カード（{SUIT_JP[new_card[1]]}3枚目）が落下")
+            flush_completed_now = True
         elif prev_suits[new_card[1]] >= 3:
             runout_changes.append(f"ボード4フラッシュ化（{SUIT_JP[new_card[1]]}4枚目・超警戒）")
+            flush_completed_now = True
 
         if new_card[0] in prev_ranks:
             runout_changes.append(f"ボードペア化（{RANK_JP[new_card[0]]}が重なった）")
@@ -130,7 +135,27 @@ def _analyze_board(board: list[tuple[int, str]]) -> dict:
         "high_card": RANK_JP[high_rank],
         "runout_changes": runout_changes if runout_changes else ["大きなボード変化なし"],
         "has_scary_runout": len(runout_changes) > 0,
+        "flush_completed_now": flush_completed_now,
+        "four_flush_board": four_flush_board,
     }
+
+
+def _count_straight_outs(hero: list[tuple[int, str]], board: list[tuple[int, str]]) -> set[tuple[int, str]]:
+    """指定されたボード状態で、次の1枚でストレートが完成するアウツ集合を返す。"""
+    all_cards = hero + board
+    if _best_score(all_cards)[0] >= 4:
+        return set()
+    known = set(all_cards)
+    unseen = [c for c in ALL_DECK if c not in known]
+    s_outs: set[tuple[int, str]] = set()
+    for card in unseen:
+        test_cards = all_cards + [card]
+        test_cat = _best_score(test_cards)[0]
+        if test_cat in (4, 8):
+            board_only_cat = _best_score(board + [card])[0] if len(board) + 1 >= 5 else 0
+            if board_only_cat < 4:
+                s_outs.add(card)
+    return s_outs
 
 
 def _evaluate_hand_and_draws(
@@ -151,85 +176,92 @@ def _evaluate_hand_and_draws(
     h_ranks = sorted([c[0] for c in hero], reverse=True)
     is_pocket = h_ranks[0] == h_ranks[1]
 
+    # 1. 完成役と細分化されたTier判定（1A / 1B / 2 / 3 / 4 / 5）
     if cat >= 6:
         names = {8: "ストレートフラッシュ", 7: "フォーカード", 6: "フルハウス"}
         made_name = names[cat]
-        tier = 1
+        tier = "1A"
     elif cat == 5:
         flush_suit = next(s for s, cnt in Counter(c[1] for c in all_cards).items() if cnt >= 5)
         hero_flush_cards = sorted([c[0] for c in hero if c[1] == flush_suit], reverse=True)
         if not hero_flush_cards:
             made_name = "ボードフラッシュ（自分の手札は使っていない）"
-            tier = 4
+            tier = "4"
         elif board_suit_counts[flush_suit] >= 4 and len(hero_flush_cards) == 1:
             top_f = hero_flush_cards[0]
             if top_f >= 13:
                 made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（強）"
-                tier = 1
+                tier = "1A"
             elif top_f >= 11:
                 made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（中程度・警戒）"
-                tier = 2
+                tier = "2"
             else:
                 made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（弱・大ベット警戒）"
-                tier = 4
+                tier = "4"
         else:
             made_name = "フラッシュ"
-            tier = 1
+            tier = "1A"
     elif cat == 4:
         if len(board) == 5 and _best_score(board)[0] >= 4:
             made_name = "ボードストレート（自分の手札は使っていない）"
-            tier = 4
+            tier = "4"
         else:
             made_name = "ストレート"
-            tier = 1
+            tier = "1A"
     elif cat == 3:
-        made_name = "セット（ポケットから3カード）" if is_pocket else "トリップス（3カード）"
-        tier = 1
+        trips_rank = score[1]
+        if trips_rank not in h_ranks:
+            made_name = f"ハイカード（ボードに{RANK_JP[trips_rank]}の3カードあり）"
+            tier = "4" if h_ranks[0] == 14 else "5"
+        else:
+            made_name = "セット（ポケットから3カード）" if is_pocket else "トリップス（3カード）"
+            tier = "1A"
     elif cat == 2:
         if len(board) >= 4 and _best_score(board)[0] == 2 and score == _best_score(board):
             made_name = "ボードツーペア（役なし実質ハイカード）"
-            tier = 5
+            tier = "5"
         else:
             made_name = "ツーペア"
-            tier = 1
+            tier = "1A"
     elif cat == 1:
         pair_rank = score[1]
         if pair_rank not in h_ranks:
             made_name = f"ハイカード（ボードに{RANK_JP[pair_rank]}ペアあり）"
-            tier = 4 if h_ranks[0] == 14 else 5
+            tier = "4" if h_ranks[0] == 14 else "5"
         elif is_pocket:
             if pair_rank > max_board:
                 made_name = f"オーバーペア（{RANK_JP[pair_rank]}のポケット）"
-                tier = 1
+                tier = "1B"
             elif pair_rank > second_board:
                 made_name = f"セカンドペア相当のポケット（{RANK_JP[pair_rank]}ポケット）"
-                tier = 2
+                tier = "2"
             else:
                 made_name = f"アンダーペア（{RANK_JP[pair_rank]}ポケット）"
-                tier = 4
+                tier = "4"
         else:
             kicker = h_ranks[1] if h_ranks[0] == pair_rank else h_ranks[0]
             if pair_rank == max_board:
                 if kicker >= 10:
                     made_name = f"トップペア・強キッカー（キッカー{RANK_JP[kicker]}）"
-                    tier = 1
+                    tier = "1B"
                 else:
                     made_name = f"トップペア・弱キッカー（キッカー{RANK_JP[kicker]}）"
-                    tier = 2
+                    tier = "2"
             elif pair_rank == second_board:
                 made_name = f"セカンドペア（{RANK_JP[pair_rank]}ヒット）"
-                tier = 2
+                tier = "2"
             else:
                 made_name = f"ボトム／サードペア（{RANK_JP[pair_rank]}ヒット）"
-                tier = 4
+                tier = "4"
     else:
         if h_ranks[0] == 14:
             made_name = f"Aハイ（キッカー{RANK_JP[h_ranks[1]]}）"
-            tier = 4
+            tier = "4"
         else:
             made_name = f"{RANK_JP[h_ranks[0]]}ハイ（役なし）"
-            tier = 5
+            tier = "5"
 
+    # 2. フロップ・ターンのドロー計算
     flush_outs: set[tuple[int, str]] = set()
     straight_outs: set[tuple[int, str]] = set()
     draw_labels: list[str] = []
@@ -245,11 +277,7 @@ def _evaluate_hand_and_draws(
                     flush_outs.add(card)
                     break
 
-            test_cat = _best_score(test_cards)[0]
-            if test_cat in (4, 8):
-                board_only_cat = _best_score(board + [card])[0] if len(board) + 1 >= 5 else 0
-                if board_only_cat < 4:
-                    straight_outs.add(card)
+        straight_outs = _count_straight_outs(hero, board)
 
         if len(flush_outs) >= 9:
             draw_labels.append(f"フラッシュドロー（{len(flush_outs)}アウツ）")
@@ -262,26 +290,40 @@ def _evaluate_hand_and_draws(
 
     primary_draw_outs = len(flush_outs | straight_outs)
 
-    if primary_draw_outs >= 8 and tier > 3:
-        tier = 3
-    elif 4 <= primary_draw_outs <= 7 and tier == 5:
-        tier = 4
+    # 強いドロー（8アウツ以上）は弱いワンペア/エアより上の Tier 3 に昇格（1A/1B/2はそのまま維持）
+    if primary_draw_outs >= 8 and tier in ("4", "5"):
+        tier = "3"
+    elif 4 <= primary_draw_outs <= 7 and tier == "5":
+        tier = "4"
+
+    # 3. リバーでの「ミスドロー（ブラフ候補）」判定
+    missed_draw_labels: list[str] = []
+    if street == "river" and tier == "5":
+        # 2枚同スートでボードに同スート2枚（フラッシュドロー不発）
+        if hero[0][1] == hero[1][1] and board_suit_counts[hero[0][1]] == 2:
+            missed_draw_labels.append(f"ミスフラッシュドロー（{SUIT_JP[hero[0][1]]}滑り）")
+        # ターン時点で4アウツ以上のストレートドローがあったが不発
+        turn_s_outs = _count_straight_outs(hero, board[:4])
+        if len(turn_s_outs) >= 4:
+            missed_draw_labels.append("ミスストレートドロー")
 
     overcards = sum(1 for r in h_ranks if r > max_board)
 
     return {
         "made_hand": made_name,
+        "hand_category": cat,
         "tier": tier,
-        "draws": draw_labels if draw_labels else ["主要ドローなし"],
+        "draws": draw_labels if draw_labels else (missed_draw_labels if missed_draw_labels else ["主要ドローなし"]),
         "primary_draw_outs": primary_draw_outs,
         "overcards_count": overcards,
+        "has_missed_draw": len(missed_draw_labels) > 0,
+        "missed_draw_details": missed_draw_labels,
     }
 
 
 def _decide_postflop_strategy(
     street: str,
-    tier: int,
-    outs: int,
+    hand_info: dict,
     board_info: dict,
     pot_type: str,
     is_ip: bool,
@@ -290,54 +332,96 @@ def _decide_postflop_strategy(
     eff_stack_bb: float,
     villain_bet_bb: float,
 ) -> dict:
+    tier = hand_info["tier"]
+    outs = hand_info["primary_draw_outs"]
+    cat = hand_info["hand_category"]
+    overcards = hand_info["overcards_count"]
+    has_missed_draw = hand_info["has_missed_draw"]
+
     spr = round(eff_stack_bb / pot_bb, 2) if pot_bb > 0 else 0.0
     pos_adv = "IP（後手・有利）" if is_ip else "OOP（先手・不利）"
     scary = board_info["has_scary_runout"]
     b_type = board_info["board_type"]
 
+    # フラッシュやフルハウスを自分が完成させているなら、フラッシュ完成カードは怖くない
+    is_scary_for_hero = scary and not (cat >= 5 and board_info["flush_completed_now"] and not board_info["four_flush_board"])
+
+    # ============================================================
+    # パターン1：相手がベットしてきた場合（ディフェンス判断）
+    # ============================================================
     if villain_bet_bb > 0:
         bet_pct = round((villain_bet_bb / pot_bb) * 100, 1)
         req_eq = round((villain_bet_bb / (pot_bb + 2 * villain_bet_bb)) * 100, 1)
         mult = 4 if street == "flop" else 2
         draw_eq = min(outs * mult, 65) if outs > 0 else 0
 
-        if tier == 1:
-            if spr <= 2.5 or bet_pct >= 66:
+        if tier == "1A":
+            if is_scary_for_hero and street in ("turn", "river"):
+                action = "コール（危険ボード完成のためスローダウン）"
+                size_note = f"ボードに危険な変化があるため、レイズで突っ込まず {villain_bet_bb}BB コールで様子を見る"
+            elif spr <= 2.5 or bet_pct >= 66 or street == "river":
                 action = "レイズ（オールインまでコミット可）"
-                size_note = f"SPR {spr} と浅いため、レイズまたはオールイン（残り {eff_stack_bb}BB）で全額取り切る"
-            elif scary:
-                action = "コール（危険カード落下のためスローダウン）"
-                size_note = f"ボードに危険な変化があるため、レイズせず {villain_bet_bb}BB コールで様子を見る"
+                size_note = f"ツーペア以上の強いバリュー（SPR {spr}）のため、レイズまたはオールイン（残り {eff_stack_bb}BB）で取り切る"
             else:
                 raise_to = min(round(villain_bet_bb * 2.8, 1), eff_stack_bb)
                 action = f"レイズ（約 {raise_to}BB へ）"
                 size_note = f"相手ベット（{villain_bet_bb}BB）の約2.8倍へバリューレイズ"
-        elif tier == 2:
-            if bet_pct <= 75 and not (scary and bet_pct >= 60):
+
+        elif tier == "1B":
+            if street == "river":
+                # リバーでは1ペアを過剰レイズしない（ブラフキャッチャー運用）
+                if bet_pct <= 80 and not (board_info["four_flush_board"] and bet_pct >= 50):
+                    action = "コール（ブラフキャッチ・レイズはしない）"
+                    size_note = f"リバーの1ペアはレイズすると強い役にしかコールされないため、{villain_bet_bb}BB コールに留める"
+                else:
+                    action = "フォールド寄り（大ベット＋危険ボード警戒）"
+                    size_note = f"ポット比 {bet_pct}% の大ベットは相手のツーペア以上に負けている可能性が高く無理に追わない"
+            elif street == "turn":
+                if bet_pct <= 85 and not (board_info["four_flush_board"] and bet_pct >= 60):
+                    action = "コール（ポットコントロール）"
+                    size_note = f"ターンの1ペアはレイズせず {villain_bet_bb}BB コールでリバーを見る"
+                else:
+                    action = "フォールド寄り"
+                    size_note = f"ポット比 {bet_pct}% の強いベット＋危険ボードのため慎重に降りる"
+            else:
+                # フロップの Tier 1B
+                if spr <= 2.0:
+                    action = "レイズ（低SPRのためオールインまでコミット可）"
+                    size_note = f"SPR {spr} と非常に浅いため、トップペア強キッカー以上は降りずに勝負"
+                else:
+                    action = "コール"
+                    size_note = f"フロップの強い1ペアはまず {villain_bet_bb}BB コールで相手のブラフも残す"
+
+        elif tier == "2":
+            max_call_pct = 50 if street == "river" else 66
+            if bet_pct <= max_call_pct and not (is_scary_for_hero and bet_pct >= 50):
                 action = "コール"
                 size_note = f"中程度の強さのためレイズせず {villain_bet_bb}BB コールでポットを抑える"
             else:
-                action = "フォールド寄り"
-                size_note = f"ポット比 {bet_pct}% の大きなベット＋危険ボードのため無理に追わない"
-        elif tier == 3:
+                action = "フォールド"
+                size_note = f"ポット比 {bet_pct}% の大きなベットに対して中程度の1ペアでは耐えられない"
+
+        elif tier == "3":
             if draw_eq >= req_eq:
-                if is_ip and outs >= 12 and spr >= 3.0 and bet_pct <= 55:
+                if street == "flop" and is_ip and outs >= 12 and spr >= 3.0 and bet_pct <= 55:
                     raise_to = min(round(villain_bet_bb * 2.8, 1), eff_stack_bb)
                     action = f"コール（または約 {raise_to}BB へセミブラフレイズ）"
-                    size_note = f"アウツ {outs}枚（勝率約{draw_eq}% >= 必要{req_eq}%）と十分なコンボドロー"
+                    size_note = f"アウツ {outs}枚（勝率約{draw_eq}% >= 必要{req_eq}%）の強力なコンボドロー"
                 else:
                     action = "コール"
                     size_note = f"ドロー勝率約 {draw_eq}% >= 必要勝率 {req_eq}% のためオッズに合う"
             else:
                 action = "フォールド"
                 size_note = f"ドロー勝率約 {draw_eq}% < 必要勝率 {req_eq}% のためオッズが合わない"
-        elif tier == 4:
-            if outs >= 4 and draw_eq >= req_eq and bet_pct <= 33:
+
+        elif tier == "4":
+            if street == "flop" and outs >= 4 and draw_eq >= req_eq and bet_pct <= 35:
                 action = "コール（小額ベット限定）"
-                size_note = f"必要勝率 {req_eq}% と安いため、弱いドローでも1枚見る価値あり"
+                size_note = f"必要勝率 {req_eq}% と安いため、ガットショット等でも1枚見る価値あり"
             else:
                 action = "フォールド"
                 size_note = f"弱いショーダウン価値ではポット比 {bet_pct}% のベットに耐えられない"
+
         else:
             action = "フォールド"
             size_note = "役もドローもないため素直に降りる"
@@ -351,51 +435,127 @@ def _decide_postflop_strategy(
             "recommended_size": size_note,
         }
 
-    if is_aggressor:
-        if tier == 1:
-            if pot_type == "3bet" or "タイプA" in b_type:
-                pct = 33
-            elif "タイプC" in b_type:
-                pct = 66
+    # ============================================================
+    # パターン2：相手がチェック、または自分が先手の場合（ストリート別進化）
+    # ============================================================
+    if street == "flop":
+        if is_aggressor:
+            if tier in ("1A", "1B"):
+                if pot_type == "3bet" or "タイプA" in b_type:
+                    pct = 33
+                elif "タイプC" in b_type:
+                    pct = 66
+                else:
+                    pct = 50
+                bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
+                action = f"ベット（ポット{pct}% / 約 {bet_amt}BB）"
+                size_note = f"{'3betポット・低SPR' if pot_type == '3bet' else b_type.split('（')[0]} に合わせたバリューベット"
+            elif tier == "2":
+                action = "チェック"
+                size_note = "中程度の強さはポットを大きくせずチェックでショーダウンを目指す"
+            elif tier == "3":
+                pct = 33 if (pot_type == "3bet" or "タイプA" in b_type) else 50
+                bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
+                action = f"ベット（セミブラフ・ポット{pct}% / 約 {bet_amt}BB）"
+                size_note = f"アウツ {outs}枚の強いドローで主導権を維持"
+            elif tier == "4":
+                if is_ip and outs >= 4 and overcards >= 2 and ("タイプA" in b_type or "タイプB" in b_type):
+                    bet_amt = min(round(pot_bb * 0.33, 1), eff_stack_bb)
+                    action = f"小さめCB（セミブラフ・ポット33% / 約 {bet_amt}BB）"
+                    size_note = "オーバーカード2枚＋ガットショット付きの好形のため安くCBを打つ"
+                else:
+                    action = "チェック"
+                    size_note = "弱いペア／Aハイはチェックして安くショーダウンを目指す"
             else:
-                pct = 50
-            bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
-            action = f"ベット（ポット{pct}% / 約 {bet_amt}BB）"
-            size_note = f"{'3betポット・低SPR' if pot_type == '3bet' else b_type.split('（')[0]} に合わせたバリューベット"
-        elif tier == 2:
-            action = "チェック"
-            size_note = "中程度の強さはポットを大きくせずチェックでショーダウンを目指す"
-        elif tier == 3:
-            pct = 33 if (pot_type == "3bet" or "タイプA" in b_type) else 50
-            bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
-            action = f"ベット（セミブラフ・ポット{pct}% / 約 {bet_amt}BB）"
-            size_note = f"アウツ {outs}枚の強いドローで主導権を維持"
-        elif tier == 4:
-            action = "チェック"
-            size_note = "弱いペア／Aハイはチェックして安くショーダウンを目指す"
+                if is_ip and ("タイプA" in b_type or pot_type == "3bet") and not is_scary_for_hero:
+                    bet_amt = min(round(pot_bb * 0.33, 1), eff_stack_bb)
+                    action = f"小さめCB（ポット33% / 約 {bet_amt}BB）"
+                    size_note = "IP＋オリジナルレイザー有利のボードのためレンジ全体で安くCB"
+                else:
+                    action = "チェック（ギブアップ）"
+                    size_note = "危険ボードまたはOOPのため、役なしハンドは無理にブラフしない"
         else:
-            if street == "flop" and is_ip and ("タイプA" in b_type or pot_type == "3bet") and not scary:
+            if not is_ip:
+                action = "チェック（ドンクベットはしない）"
+                size_note = "フロップ先手はオリジナルレイザーに一度アクションを回すのが基本"
+            elif tier in ("1A", "1B"):
+                bet_amt = min(round(pot_bb * 0.55, 1), eff_stack_bb)
+                action = f"ベット（ポット55% / 約 {bet_amt}BB）"
+                size_note = "相手がチェックで弱さを見せたため強い役でバリューを取る"
+            elif tier == "3":
+                bet_amt = min(round(pot_bb * 0.50, 1), eff_stack_bb)
+                action = f"ベット（セミブラフ・ポット50% / 約 {bet_amt}BB）"
+                size_note = f"相手のチェックに対してアウツ {outs}枚のドローで仕掛ける"
+            else:
+                action = "チェック（チェックバック）"
+                size_note = "無料で次のカードを見る、または安全にショーダウンへ向かう"
+
+    elif street == "turn":
+        # ターン：レンジを二極化（ポラライズ）し、打つときは66〜75%へサイズアップ
+        pct = 50 if pot_type == "3bet" else 70
+        bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
+
+        if tier == "1A":
+            action = f"ベット（ダブルバレル・ポット{pct}% / 約 {bet_amt}BB）"
+            size_note = "ツーペア以上の強い役のため、リバーのオールインを見据えてサイズを上げて打つ"
+        elif tier == "1B":
+            if is_scary_for_hero:
+                action = "チェック（危険カード落下のためポットコントロール）"
+                size_note = "ターンでボードに危険な変化が起きたため、1ペアでは無理に大きくせずチェックで守る"
+            elif is_aggressor or is_ip:
+                action = f"ベット（バリュー・ポット{pct}% / 約 {bet_amt}BB）"
+                size_note = "クリーンなターンカードのため、相手の弱いペアやドローから大きめにバリューを取る"
+            else:
+                action = "チェック（チェックコール予定）"
+                size_note = "OOPの1ペアは無理に先打ちせず、相手のベットを受け止める構えを取る"
+        elif tier == "2":
+            action = "チェック（ポットコントロール）"
+            size_note = "ターンで中程度の1ペアを打ち続けると強い役にしかコールされないためチェック"
+        elif tier == "3":
+            action = f"ベット（セミブラフ・ポット{pct}% / 約 {bet_amt}BB）"
+            size_note = f"アウツ {outs}枚の強いドローのため、相手を降ろす圧力と逆転の両方を狙って打ち続ける"
+        elif tier == "4" and is_ip and outs >= 4 and overcards >= 2 and not is_scary_for_hero:
+            action = f"ベット（セミブラフ・ポット{pct}% / 約 {bet_amt}BB）"
+            size_note = "ガットショット＋オーバーカード2枚の有効アウツがあるため、IPからダブルバレルを継続"
+        else:
+            action = "チェック（ギブアップ）"
+            size_note = "ターンは相手のレンジも強くなっているため、有効なドローがない役なしは打ち続けない"
+
+    else:
+        # リバー：ツーペア以上は大きくバリュー、1ペアは薄く/チェック、ミスドローはブラフ候補
+        if tier == "1A":
+            if board_info["four_flush_board"] and cat < 5:
                 bet_amt = min(round(pot_bb * 0.33, 1), eff_stack_bb)
-                action = f"小さめCB（ポット33% / 約 {bet_amt}BB）"
-                size_note = "IP＋オリジナルレイザー有利のボードのためレンジ全体で安くCB"
+                action = f"小さめバリューベット（ポット33% / 約 {bet_amt}BB）"
+                size_note = "ボードに同マーク4枚あるためサイズを抑えてバリューを取り、大きなレイズには降りる"
+            elif spr <= 1.2:
+                action = f"オールイン（残り {eff_stack_bb}BB）"
+                size_note = f"SPR {spr} と残りスタックがポットと同等以下のため、ツーペア以上で全額取り切る"
+            else:
+                bet_amt = min(round(pot_bb * 0.80, 1), eff_stack_bb)
+                action = f"大きめバリューベット（ポット80% / 約 {bet_amt}BB）"
+                size_note = "リバーのツーペア以上はポラライズした大きなサイズで相手の1ペアから最大バリューを取る"
+        elif tier == "1B":
+            if is_ip and not is_scary_for_hero:
+                bet_amt = min(round(pot_bb * 0.50, 1), eff_stack_bb)
+                action = f"薄めのバリューベット（ポット50% / 約 {bet_amt}BB）"
+                size_note = "安全なリバーでIPのため、相手のセカンドペア等からコールをもらう中サイズを打つ"
+            else:
+                action = "チェック（ショーダウン／チェックコール）"
+                size_note = "OOPまたは危険なリバーのため、1ペアでは無理に打たずチェックで安全に勝負する"
+        elif tier in ("2", "4"):
+            action = "チェック（ショーダウン）"
+            size_note = "一定のショーダウン勝率があるため、ブラフに変えずチェックで勝ちに行く"
+        else:
+            # Tier 5（役なし）のとき、ミスドローならブラフ候補、純粋なエアならギブアップ
+            if has_missed_draw and (is_aggressor or is_ip) and spr >= 0.5 and not board_info["four_flush_board"]:
+                bet_amt = min(round(pot_bb * 0.75, 1), eff_stack_bb)
+                missed_txt = "・".join(hand_info["missed_draw_details"])
+                action = f"ブラフベット（ポット75% / 約 {bet_amt}BB）"
+                size_note = f"ショーダウンで勝てない「{missed_txt}」のため、相手の弱いペアやAハイを降ろすブラフを打つ"
             else:
                 action = "チェック（ギブアップ）"
-                size_note = "危険ボードまたはOOPのため、役なしハンドは無理にブラフしない"
-    else:
-        if not is_ip and street == "flop":
-            action = "チェック（ドンクベットはしない）"
-            size_note = "フロップ先手はオリジナルレイザーに一度アクションを回すのが基本"
-        elif tier == 1:
-            bet_amt = min(round(pot_bb * 0.60, 1), eff_stack_bb)
-            action = f"ベット（ポット60% / 約 {bet_amt}BB）"
-            size_note = "相手がチェックで弱さを見せたため強い役でバリューを取る"
-        elif tier == 3:
-            bet_amt = min(round(pot_bb * 0.50, 1), eff_stack_bb)
-            action = f"ベット（セミブラフ・ポット50% / 約 {bet_amt}BB）"
-            size_note = f"相手のチェックに対してアウツ {outs}枚のドローで仕掛ける"
-        else:
-            action = "チェック（チェックバック）"
-            size_note = "無料で次のカードを見る、または安全にショーダウンへ向かう"
+                size_note = "ショーダウン勝率も適切なブラフ根拠もないため、無理に打たず諦める"
 
     return {
         "spr": spr,
@@ -445,8 +605,7 @@ def analyze_postflop_full(
     hand_info = _evaluate_hand_and_draws(hero, board_cards, street)
     strat_info = _decide_postflop_strategy(
         street=street,
-        tier=hand_info["tier"],
-        outs=hand_info["primary_draw_outs"],
+        hand_info=hand_info,
         board_info=board_info,
         pot_type=p_type,
         is_ip=is_ip,
