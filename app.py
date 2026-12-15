@@ -44,7 +44,7 @@ SYSTEM_INSTRUCTION = f"""
 
 【回答のルール】
 1. 結論（推奨アクションと具体的なBB数やポット比サイズ）を最初に1行で伝える。
-2. プリフロップの判定結果が提示された場合、その `action` と `recommended_size` が絶対的な正解であり、たとえ弱い手であってもポーカーの一般常識で勝手に書き換えてはならない。
+2. プリフロップの判定結果が提示された場合、その `action` と `recommended_size` が絶対的な正解であり、たとえ弱い手であってもポーカーの一般常識で勝手に書き換えてはならない。相手がリンプ（1BBコール参加）してきた場面（`vs_limp`）は、自分のオープンレンジ（BBはCOオープン基準）のハンドで3.5BBへアイソレーションレイズする。
 3. マーク（スート）が指定されておらず結果が分かれる場合は、次の形式で箇条書きにする：
    - **同じマーク（スーテッド）の場合：** ○○
    - **違うマーク（オフスート）の場合：** ○○
@@ -171,7 +171,6 @@ if mode == "💬 チャット相談":
             horizontal=True,
         )
 
-        # ポット種類と基本情報
         if street == "プリフロップ":
             col_p1, col_p2 = st.columns(2)
             with col_p1:
@@ -195,7 +194,6 @@ if mode == "💬 チャット相談":
                     step=0.5,
                 )
 
-        # 自分の手札（スマホでも押しやすい2列×2段構成）
         st.markdown("**自分の手札**")
         hc1, hc2 = st.columns(2)
         with hc1:
@@ -222,6 +220,7 @@ if mode == "💬 チャット相談":
             if hero_pos != "BB":
                 sit_options.append("誰もレイズしていない（オープン判断 / RFI）")
             if hero_idx > 0:
+                sit_options.append("相手がリンプ（1BBコール）してきた（vs Limp）")
                 sit_options.append("相手がオープンレイズした（vs RFI）")
             if hero_pos != "BB":
                 sit_options.append("自分のオープンに相手が3betしてきた（vs 3bet）")
@@ -233,6 +232,11 @@ if mode == "💬 チャット相談":
                 villain_pos = ""
                 sit_code = "rfi"
                 situation_text = f"プリフロップ / RFI / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
+            elif "vs Limp" in pf_sit:
+                valid_villains = POS_LIST[:hero_idx]
+                villain_pos = st.selectbox("リンプしてきた相手のポジション", valid_villains)
+                sit_code = "vs_limp"
+                situation_text = f"プリフロップ / vs {villain_pos}リンプ（1BBコール参加） / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
             elif "vs RFI" in pf_sit:
                 valid_villains = POS_LIST[:hero_idx]
                 villain_pos = st.selectbox("オープンした相手のポジション", valid_villains)
@@ -257,7 +261,6 @@ if mode == "💬 チャット相談":
             }
 
         else:
-            # ポストフロップ（スマホでも押しやすい3列構成）
             st.markdown("**ボードカード**")
             fc1, fc2, fc3 = st.columns(3)
             with fc1:
@@ -365,7 +368,6 @@ if mode == "💬 チャット相談":
                     "post_params": post_params,
                 }
 
-    # これまでのチャット履歴を表示
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -374,9 +376,6 @@ if mode == "💬 チャット相談":
                     for item in msg["logs"]:
                         st.markdown(f"- {item}")
 
-    # --------------------------------------------------------
-    # 処理ルートA：ボタン入力パネルからの高速実行（1往復＋ストリーミング）
-    # --------------------------------------------------------
     if ui_submitted_data is not None:
         user_display = f"【状況入力】{ui_submitted_data['situation_text']}"
         st.session_state.messages.append({"role": "user", "content": user_display})
@@ -398,7 +397,6 @@ if mode == "💬 チャット相談":
             + list(calc.last_calculations)
         )
 
-        # 過去の会話文脈があれば引き継ぎ、最後は確定したPython判定結果を渡す
         history = [
             types.Content(
                 role="model" if m["role"] == "assistant" else "user",
@@ -424,10 +422,7 @@ if mode == "💬 チャット相談":
             {"role": "assistant", "content": reply, "logs": logs_used}
         )
 
-    # --------------------------------------------------------
-    # 処理ルートB：下部の自由入力欄からの追加質問（統合ツール実行）
-    # --------------------------------------------------------
-    chat_prompt = st.chat_input("追加の質問や自由入力（例：相手がコールしてターンに2♠が落ちたら？）")
+    chat_prompt = st.chat_input("追加の質問や自由入力（例：UTGがリンプしてきてBTNでAJo、どうする？）")
     if chat_prompt:
         st.session_state.messages.append({"role": "user", "content": chat_prompt})
         with st.chat_message("user"):
@@ -503,6 +498,7 @@ else:
 
     CATEGORY_LABELS = {
         "rfi": "RFI（オープンレイズ）",
+        "vs_limp": "vs Limp（リンプに対する3.5BBレイズ）",
         "vs_rfi": "vs RFI（相手のオープンに対する対応）",
         "vs_3bet": "vs 3bet（自分のオープンに3betされた対応）",
         "vs_4bet": "vs 4bet（自分の3betに4betされた対応）",
@@ -512,7 +508,7 @@ else:
     with col_cat:
         category = st.selectbox(
             "状況カテゴリ",
-            options=list(CATEGORY_LABELS.keys()),
+            options=[k for k in CATEGORY_LABELS.keys() if k in ranges],
             format_func=lambda k: CATEGORY_LABELS[k],
         )
     with col_spot:
@@ -527,7 +523,7 @@ else:
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("🟥 レイズ", f"{stats['raise_pct']}%")
     m2.metric("🟩 コール", f"{stats['call_pct']}%")
-    m3.metric("⬜ フォールド", f"{stats['fold_pct']}%")
+    m3.metric("⬜ フォールド（BBはチェック）" if category == "vs_limp" else "⬜ フォールド", f"{stats['fold_pct']}%")
     m4.metric("推奨レイズ額", spot.get("size", "-"))
 
     matrix = preflop.get_13x13_matrix()
@@ -579,7 +575,7 @@ else:
     # パターンB：管理者（ロック解除中のみクリック編集可能）
     else:
         brush_options = ["🟥 レイズ（塗る / 消す）", "⬜ フォールドにする"]
-        if category != "rfi":
+        if category not in ("rfi", "vs_limp"):
             brush_options.insert(1, "🟩 コール（塗る / 消す）")
 
         brush = st.radio(
@@ -656,11 +652,18 @@ else:
                 st.success(f"推奨レイズ額を「{new_size}」に更新しました。")
                 st.rerun()
 
+            if category == "vs_limp":
+                st.divider()
+                if st.button("最新のRFI（オープン）レンジを全ポジションのvs Limpへ同期する"):
+                    preflop.sync_vs_limp_with_rfi()
+                    st.success("最新のRFIレンジを vs Limp（3.5BB）へ同期しました。")
+                    st.rerun()
+
             st.divider()
             st.markdown("**短縮記法でまとめて反映**（例：`66+, A5s+, KTs+, AJo+`）")
             bulk_raise = st.text_input("レイズに追加・上書きするレンジ（空欄なら変更なし）", key="bulk_r")
             bulk_call = ""
-            if category != "rfi":
+            if category not in ("rfi", "vs_limp"):
                 bulk_call = st.text_input("コールに上書きするレンジ（空欄なら変更なし）", key="bulk_c")
             if st.button("短縮記法で上書き保存"):
                 if bulk_raise.strip():
