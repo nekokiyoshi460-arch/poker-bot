@@ -8,6 +8,7 @@ from google.genai import types
 from google.genai.errors import ServerError
 
 import calc
+import postflop
 import preflop
 
 st.set_page_config(page_title="ポーカー初心者GTOサポートBot", page_icon="♠️", layout="wide")
@@ -37,7 +38,7 @@ RULES_TEXT = Path("rules.md").read_text(encoding="utf-8")
 
 SYSTEM_INSTRUCTION = f"""
 あなたはポーカー初心者向けのGTO簡易戦略コーチです。
-必ず提供された【ツール（最新のプリフロップ表・計算機）】と【簡易GTOルール表】だけを根拠にして回答してください。
+必ず提供された【ツール（最新のプリフロップ表・ポストフロップ判定・計算機）】と【簡易GTOルール表】だけを根拠にして回答してください。
 エクスプロイト（相手の癖や傾向を読む調整）は一切提案しないでください。
 
 【回答のルール】
@@ -46,7 +47,7 @@ SYSTEM_INSTRUCTION = f"""
 3. マーク（スート）が指定されておらず結果が分かれる場合は、次の形式で箇条書きにする：
    - **同じマーク（スーテッド）の場合：** ○○
    - **違うマーク（オフスート）の場合：** ○○
-4. フロップ以降でポット額・スタック・相手のベット額・ドローのアウツ数など数値が関わる質問では、絶対に暗算せず、必ず `calculate_bet_and_spr` または `calculate_call_odds` を呼び出してその結果を使う。
+4. フロップ以降の質問では、必ず最初に `analyze_postflop_hand` を呼び出して現在の役・強さ（Tier 1〜5）・正確なドローアウツ数・ボードタイプを確定させる。その上で、ポット額・スタック・相手のベット額など数値が関わる場合は、暗算せず必ず `calculate_bet_and_spr` または `calculate_call_odds`（`outs` には `analyze_postflop_hand` で出た `primary_draw_outs` をそのまま入れる）を呼び出して結論を出す。
 5. 理由は専門用語（ポラライズ、レンジアドバンテージ、EV、MDFなど）をそのまま使わず、初心者にも分かる自然な日本語で2〜3行にまとめる。
 6. 質問に判断必須の情報（ポジション、手札、相手のポジション、ボード、ポット額など）が抜けている場合は、勝手に推測せず足りない情報だけを短く聞き返す。
 
@@ -113,17 +114,15 @@ if mode == "💬 チャット相談":
     ui_prompt = None
 
     with st.expander("🃏 ハンド状況を入力して相談する（ボタン選択式）", expanded=True):
-        # 1. ストリート選択
         street = st.radio(
             "現在のストリート",
             ["プリフロップ", "フロップ", "ターン", "リバー"],
             horizontal=True,
         )
 
-        # 2. 基本情報（自分のポジション・有効スタック）
         col_p1, col_p2 = st.columns(2)
         with col_p1:
-            hero_pos = st.selectbox("自分のポジション", POS_LIST, index=3)  # デフォルトBTN
+            hero_pos = st.selectbox("自分のポジション", POS_LIST, index=3)
         with col_p2:
             eff_stack = st.number_input(
                 "有効スタック（BB）",
@@ -133,7 +132,6 @@ if mode == "💬 チャット相談":
                 step=0.5,
             )
 
-        # 3. 自分の手札（2枚）
         st.markdown("**自分の手札**")
         hc1, hc2, hc3, hc4 = st.columns(4)
         h1_r = hc1.selectbox("1枚目 数字", RANKS_LIST, index=0, key="h1_r")
@@ -143,7 +141,6 @@ if mode == "💬 チャット相談":
         hero_card1 = f"{h1_r}{h1_s}"
         hero_card2 = f"{h2_r}{h2_s}"
 
-        # 4. ストリート別の詳細状況
         board_cards: list[str] = []
         valid_situation = True
         situation_text = ""
@@ -152,7 +149,6 @@ if mode == "💬 チャット相談":
             st.markdown("**プリフロップの状況**")
             hero_idx = POS_LIST.index(hero_pos)
 
-            # 自分のポジションに応じて選択可能な状況を自動整理
             sit_options = []
             if hero_pos != "BB":
                 sit_options.append("誰もレイズしていない（オープン判断 / RFI）")
@@ -196,7 +192,6 @@ if mode == "💬 チャット相談":
                 )
 
         else:
-            # ポストフロップ（フロップ・ターン・リバー）
             st.markdown("**ボードカード**")
             fc1, fc2, fc3, fc4, fc5, fc6 = st.columns(6)
             f1_r = fc1.selectbox("フロップ1 数字", RANKS_LIST, index=1, key="f1_r")
@@ -256,7 +251,6 @@ if mode == "💬 チャット相談":
                 f"アクション状況: {act_desc}"
             )
 
-        # 5. カード重複チェック ＆ 送信ボタン
         all_cards = [hero_card1, hero_card2] + board_cards
         has_duplicate = len(set(all_cards)) != len(all_cards)
 
@@ -274,7 +268,6 @@ if mode == "💬 チャット相談":
                     st.session_state.messages = []
                 ui_prompt = f"【状況入力】{situation_text}\n最適なアクションとサイズを教えてください。"
 
-    # これまでのチャット履歴を表示
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -283,7 +276,6 @@ if mode == "💬 チャット相談":
                     for item in msg["logs"]:
                         st.markdown(f"- {item}")
 
-    # 下部の自由入力欄（追加質問・フォローアップ用）
     chat_prompt = st.chat_input("追加の質問や自由入力（例：相手がコールしてターンに2♠が落ちたら？）")
     prompt = ui_prompt or chat_prompt
 
@@ -303,10 +295,11 @@ if mode == "💬 チャット相談":
         models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
         reply = None
 
-        with st.spinner("最新のレンジ表を確認＆計算中..."):
+        with st.spinner("レンジ表・役判定・確率を計算中..."):
             for model_name in models_to_try:
                 try:
                     preflop.last_lookups.clear()
+                    postflop.last_analyses.clear()
                     calc.last_calculations.clear()
 
                     response = client.models.generate_content(
@@ -316,6 +309,7 @@ if mode == "💬 チャット相談":
                             system_instruction=SYSTEM_INSTRUCTION,
                             tools=[
                                 preflop.lookup_preflop_action,
+                                postflop.analyze_postflop_hand,
                                 calc.calculate_bet_and_spr,
                                 calc.calculate_call_odds,
                             ],
@@ -332,7 +326,11 @@ if mode == "💬 チャット相談":
         if reply is None:
             st.warning("現在Google側のサーバーが大変混雑しています。数秒おいてもう一度送信してください。")
         else:
-            logs_used = list(preflop.last_lookups) + list(calc.last_calculations)
+            logs_used = (
+                list(preflop.last_lookups)
+                + list(postflop.last_analyses)
+                + list(calc.last_calculations)
+            )
             st.session_state.messages.append(
                 {"role": "assistant", "content": reply, "logs": logs_used}
             )
