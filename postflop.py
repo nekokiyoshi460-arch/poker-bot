@@ -10,6 +10,9 @@ SUIT_MAP = {"♠": "s", "♥": "h", "♦": "d", "♣": "c", "s": "s", "h": "h", 
 SUIT_JP = {"s": "♠", "h": "♥", "d": "♦", "c": "♣"}
 RANK_JP = {v: k for k, v in RANK_MAP.items()}
 
+# ポストフロップの行動順（数字が大きいほど後手＝IPで有利）
+POSTFLOP_ORDER = {"SB": 0, "BB": 1, "UTG": 2, "HJ": 3, "CO": 4, "BTN": 5}
+
 ALL_DECK = [(r, s) for r in range(2, 15) for s in ("s", "h", "d", "c")]
 
 # 画面の検算ボックスに表示するための履歴リスト
@@ -75,7 +78,7 @@ def _best_score(cards: list[tuple[int, str]]) -> tuple:
 
 
 def _analyze_board(board: list[tuple[int, str]]) -> dict:
-    """ボードのテクスチャ（スート偏り・ペア・ハイカード・タイプA〜D）を判定する。"""
+    """ボードのテクスチャ（スート偏り・ペア・ハイカード・タイプA〜D）とランアウト変化を判定する。"""
     b_ranks = sorted([c[0] for c in board], reverse=True)
     b_suits = [c[1] for c in board]
     suit_counts = Counter(b_suits)
@@ -108,11 +111,32 @@ def _analyze_board(board: list[tuple[int, str]]) -> dict:
     else:
         board_type = "タイプB（ミドル〜ロー・ドライ：落ち着いて判断）"
 
+    # ターン・リバーでのランアウト変化（危険カード落下）の検出
+    runout_changes: list[str] = []
+    if len(board) >= 4:
+        prev_board = board[:-1]
+        new_card = board[-1]
+        prev_suits = Counter(c[1] for c in prev_board)
+        prev_ranks = [c[0] for c in prev_board]
+
+        if prev_suits[new_card[1]] == 2:
+            runout_changes.append(f"フラッシュ完成カード（{SUIT_JP[new_card[1]]}3枚目）が落下")
+        elif prev_suits[new_card[1]] >= 3:
+            runout_changes.append(f"ボード4フラッシュ化（{SUIT_JP[new_card[1]]}4枚目・超警戒）")
+
+        if new_card[0] in prev_ranks:
+            runout_changes.append(f"ボードペア化（{RANK_JP[new_card[0]]}が重なった）")
+
+        if new_card[0] > max(prev_ranks) and new_card[0] >= 13:
+            runout_changes.append(f"強いオーバーカード（{RANK_JP[new_card[0]]}）が落下")
+
     return {
         "board_type": board_type,
         "suit_texture": suit_texture,
         "is_paired": is_paired,
         "high_card": RANK_JP[high_rank],
+        "runout_changes": runout_changes if runout_changes else ["大きなボード変化なし"],
+        "has_scary_runout": len(runout_changes) > 0,
     }
 
 
@@ -130,6 +154,7 @@ def _evaluate_hand_and_draws(
     b_unique = sorted(set(b_ranks), reverse=True)
     max_board = b_unique[0]
     second_board = b_unique[1] if len(b_unique) >= 2 else 0
+    board_suit_counts = Counter(c[1] for c in board)
 
     h_ranks = sorted([c[0] for c in hero], reverse=True)
     is_pocket = h_ranks[0] == h_ranks[1]
@@ -141,10 +166,21 @@ def _evaluate_hand_and_draws(
         tier = 1
     elif cat == 5:
         flush_suit = next(s for s, cnt in Counter(c[1] for c in all_cards).items() if cnt >= 5)
-        hero_flush_cards = [c[0] for c in hero if c[1] == flush_suit]
+        hero_flush_cards = sorted([c[0] for c in hero if c[1] == flush_suit], reverse=True)
         if not hero_flush_cards:
             made_name = "ボードフラッシュ（自分の手札は使っていない）"
             tier = 4
+        elif board_suit_counts[flush_suit] >= 4 and len(hero_flush_cards) == 1:
+            top_f = hero_flush_cards[0]
+            if top_f >= 13:
+                made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（強）"
+                tier = 1
+            elif top_f >= 11:
+                made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（中程度・警戒）"
+                tier = 2
+            else:
+                made_name = f"ボード4フラッシュ＋{RANK_JP[top_f]}ハイフラッシュ（弱・大ベット警戒）"
+                tier = 4
         else:
             made_name = "フラッシュ"
             tier = 1
@@ -241,36 +277,177 @@ def _evaluate_hand_and_draws(
     elif 4 <= primary_draw_outs <= 7 and tier == 5:
         tier = 4
 
-    tier_descriptions = {
-        1: "Tier 1（強いバリュー：基本ベット・レイズ、低SPRならオールインも辞さない）",
-        2: "Tier 2（中程度の強さ：ポットを大きくしすぎず、チェックやコールで進める）",
-        3: "Tier 3（強いドロー：8アウツ以上。セミブラフやオッズが合えばコール）",
-        4: "Tier 4（弱いショーダウン価値／弱ドロー：基本チェック、相手のベットには慎重にフォールド寄り）",
-        5: "Tier 5（役なし・ドローなし：基本チェック／ベットされたらフォールド）",
-    }
-
     overcards = sum(1 for r in h_ranks if r > max_board)
 
     return {
         "made_hand": made_name,
         "tier": tier,
-        "tier_guide": tier_descriptions[tier],
         "draws": draw_labels if draw_labels else ["主要ドローなし"],
         "primary_draw_outs": primary_draw_outs,
         "overcards_count": overcards,
     }
 
 
+def _decide_postflop_strategy(
+    street: str,
+    tier: int,
+    outs: int,
+    board_info: dict,
+    pot_type: str,
+    is_ip: bool,
+    is_aggressor: bool,
+    pot_bb: float,
+    eff_stack_bb: float,
+    villain_bet_bb: float,
+) -> dict:
+    """SPR・オッズ・ポット種別・IP/OOP・ランアウト変化を統合して推奨アクションとサイズを確定する。"""
+    spr = round(eff_stack_bb / pot_bb, 2) if pot_bb > 0 else 0.0
+    pos_adv = "IP（後手・有利）" if is_ip else "OOP（先手・不利）"
+    scary = board_info["has_scary_runout"]
+    b_type = board_info["board_type"]
+
+    # 相手がベットしてきた場合（ディフェンス判断）
+    if villain_bet_bb > 0:
+        bet_pct = round((villain_bet_bb / pot_bb) * 100, 1)
+        req_eq = round((villain_bet_bb / (pot_bb + 2 * villain_bet_bb)) * 100, 1)
+        mult = 4 if street == "flop" else 2
+        draw_eq = min(outs * mult, 65) if outs > 0 else 0
+
+        if tier == 1:
+            if spr <= 2.5 or bet_pct >= 66:
+                action = "レイズ（オールインまでコミット可）"
+                size_note = f"SPR {spr} と浅いため、レイズまたはオールイン（残り {eff_stack_bb}BB）で全額取り切る"
+            elif scary:
+                action = "コール（危険カード落下のためスローダウン）"
+                size_note = f"ボードに危険な変化があるため、レイズせず {villain_bet_bb}BB コールで様子を見る"
+            else:
+                raise_to = min(round(villain_bet_bb * 2.8, 1), eff_stack_bb)
+                action = f"レイズ（約 {raise_to}BB へ）"
+                size_note = f"相手ベット（{villain_bet_bb}BB）の約2.8倍へバリューレイズ"
+        elif tier == 2:
+            if bet_pct <= 75 and not (scary and bet_pct >= 60):
+                action = "コール"
+                size_note = f"中程度の強さのためレイズせず {villain_bet_bb}BB コールでポットを抑える"
+            else:
+                action = "フォールド寄り"
+                size_note = f"ポット比 {bet_pct}% の大きなベット＋危険ボードのため無理に追わない"
+        elif tier == 3:
+            if draw_eq >= req_eq:
+                if is_ip and outs >= 12 and spr >= 3.0 and bet_pct <= 55:
+                    raise_to = min(round(villain_bet_bb * 2.8, 1), eff_stack_bb)
+                    action = f"コール（または約 {raise_to}BB へセミブラフレイズ）"
+                    size_note = f"アウツ {outs}枚（勝率約{draw_eq}% >= 必要{req_eq}%）と十分なコンボドロー"
+                else:
+                    action = "コール"
+                    size_note = f"ドロー勝率約 {draw_eq}% >= 必要勝率 {req_eq}% のためオッズに合う"
+            else:
+                action = "フォールド"
+                size_note = f"ドロー勝率約 {draw_eq}% < 必要勝率 {req_eq}% のためオッズが合わない"
+        elif tier == 4:
+            if outs >= 4 and draw_eq >= req_eq and bet_pct <= 33:
+                action = "コール（小額ベット限定）"
+                size_note = f"必要勝率 {req_eq}% と安いため、弱いドローでも1枚見る価値あり"
+            else:
+                action = "フォールド"
+                size_note = f"弱いショーダウン価値ではポット比 {bet_pct}% のベットに耐えられない"
+        else:
+            action = "フォールド"
+            size_note = "役もドローもないため素直に降りる"
+
+        return {
+            "spr": spr,
+            "position_advantage": pos_adv,
+            "required_equity_pct": req_eq,
+            "draw_equity_pct": draw_eq,
+            "recommended_action": action,
+            "recommended_size": size_note,
+        }
+
+    # 相手がチェック、または自分が先にアクションする場合（ベット／チェック判断）
+    if is_aggressor:
+        if tier == 1:
+            if pot_type == "3bet" or "タイプA" in b_type:
+                pct = 33
+            elif "タイプC" in b_type:
+                pct = 66
+            else:
+                pct = 50
+            bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
+            action = f"ベット（ポット{pct}% / 約 {bet_amt}BB）"
+            size_note = f"{'3betポット・低SPR' if pot_type == '3bet' else b_type.split('（')[0]} に合わせたバリューベット"
+        elif tier == 2:
+            action = "チェック"
+            size_note = "中程度の強さはポットを大きくせずチェックでショーダウンを目指す"
+        elif tier == 3:
+            pct = 33 if (pot_type == "3bet" or "タイプA" in b_type) else 50
+            bet_amt = min(round(pot_bb * (pct / 100), 1), eff_stack_bb)
+            action = f"ベット（セミブラフ・ポット{pct}% / 約 {bet_amt}BB）"
+            size_note = f"アウツ {outs}枚の強いドローで主導権を維持"
+        elif tier == 4:
+            action = "チェック"
+            size_note = "弱いペア／Aハイはチェックして安くショーダウンを目指す"
+        else:
+            if street == "flop" and is_ip and ("タイプA" in b_type or pot_type == "3bet") and not scary:
+                bet_amt = min(round(pot_bb * 0.33, 1), eff_stack_bb)
+                action = f"小さめCB（ポット33% / 約 {bet_amt}BB）"
+                size_note = "IP＋オリジナルレイザー有利のボードのためレンジ全体で安くCB"
+            else:
+                action = "チェック（ギブアップ）"
+                size_note = "危険ボードまたはOOPのため、役なしハンドは無理にブラフしない"
+    else:
+        # 自分がコール側（ディフェンス側）
+        if not is_ip and street == "flop":
+            action = "チェック（ドンクベットはしない）"
+            size_note = "フロップ先手はオリジナルレイザーに一度アクションを回すのが基本"
+        elif tier == 1:
+            bet_amt = min(round(pot_bb * 0.60, 1), eff_stack_bb)
+            action = f"ベット（ポット60% / 約 {bet_amt}BB）"
+            size_note = "相手がチェックで弱さを見せたため強い役でバリューを取る"
+        elif tier == 3:
+            bet_amt = min(round(pot_bb * 0.50, 1), eff_stack_bb)
+            action = f"ベット（セミブラフ・ポット50% / 約 {bet_amt}BB）"
+            size_note = f"相手のチェックに対してアウツ {outs}枚のドローで仕掛ける"
+        else:
+            action = "チェック（チェックバック）"
+            size_note = "無料で次のカードを見る、または安全にショーダウンへ向かう"
+
+    return {
+        "spr": spr,
+        "position_advantage": pos_adv,
+        "required_equity_pct": None,
+        "draw_equity_pct": min(outs * (4 if street == "flop" else 2), 65) if outs > 0 else 0,
+        "recommended_action": action,
+        "recommended_size": size_note,
+    }
+
+
 # ============================================================
-# AI（Gemini）から呼び出されるメイン関数
+# メイン統合関数（UI直接呼び出し ＆ AIツール呼び出し共通）
 # ============================================================
 
-def analyze_postflop_hand(hero_hand: str, board: str) -> dict:
-    """手札2枚とボード3〜5枚から、現在の役・強さランク(Tier 1〜5)・正確なアウツ数・ボードタイプを判定する。
+def analyze_postflop_full(
+    hero_hand: str,
+    board: str,
+    hero_position: str = "BTN",
+    villain_position: str = "BB",
+    pot_type: str = "SRP",
+    is_aggressor: bool = True,
+    pot_bb: float = 6.5,
+    eff_stack_bb: float = 97.5,
+    villain_bet_bb: float = 0.0,
+) -> dict:
+    """手札・ボード・ポット状況から役・Tier・アウツ・IP/OOP・SPR・オッズ・推奨アクションを一括算出する。
 
     Args:
         hero_hand: 自分の手札2枚（例："K♠ Q♠", "AsKd"）
-        board: ボードのカード3〜5枚（例："K♦ 8♣ 3♥", "A♠ 9♦ 4♣ 2♠"）
+        board: ボードのカード3〜5枚（例："K♦ 8♣ 3♥"）
+        hero_position: 自分のポジション（UTG, HJ, CO, BTN, SB, BB）
+        villain_position: 相手のポジション（UTG, HJ, CO, BTN, SB, BB）
+        pot_type: ポットの種類（"SRP" または "3bet"）
+        is_aggressor: 自分がプリフロップのオリジナルレイザーなら True、コール側なら False
+        pot_bb: 現在のポット額（BB）
+        eff_stack_bb: 有効スタック（BB）
+        villain_bet_bb: 相手の直前のベット額（BB）。相手がチェックまたは自分が先手なら 0.0
     """
     hero = _parse_cards(hero_hand)
     board_cards = _parse_cards(board)
@@ -289,23 +466,31 @@ def analyze_postflop_hand(hero_hand: str, board: str) -> dict:
     n_board = len(board_cards)
     street = street_map[n_board]
 
+    h_pos = hero_position.upper().strip()
+    v_pos = villain_position.upper().strip()
+    is_ip = POSTFLOP_ORDER.get(h_pos, 5) > POSTFLOP_ORDER.get(v_pos, 0)
+    p_type = "3bet" if "3" in str(pot_type) else "SRP"
+
     board_info = _analyze_board(board_cards)
     hand_info = _evaluate_hand_and_draws(hero, board_cards, street)
+    strat_info = _decide_postflop_strategy(
+        street=street,
+        tier=hand_info["tier"],
+        outs=hand_info["primary_draw_outs"],
+        board_info=board_info,
+        pot_type=p_type,
+        is_ip=is_ip,
+        is_aggressor=is_aggressor,
+        pot_bb=pot_bb,
+        eff_stack_bb=eff_stack_bb,
+        villain_bet_bb=villain_bet_bb,
+    )
 
     h_str = " ".join(_format_card(c) for c in hero)
     b_str = " ".join(_format_card(c) for c in board_cards)
     draws_str = " / ".join(hand_info["draws"])
+    runout_str = " / ".join(board_info["runout_changes"])
 
-    last_analyses.append(
-        f"**[ポストフロップ判定({street_jp[n_board]})]** 手札 `{h_str}` / ボード `{b_str}` "
-        f"→ 役: **{hand_info['made_hand']}** / **{hand_info['tier_guide'].split('（')[0]}** "
-        f"/ ドロー: `{draws_str}`（計算用アウツ: `{hand_info['primary_draw_outs']}枚`） / {board_info['board_type'].split('（')[0]}"
-    )
-
-    return {
-        "street": street,
-        "hero_hand": h_str,
-        "board": b_str,
-        **board_info,
-        **hand_info,
-    }
+    log_line = (
+        f"**[ポストフロップ統合判定({street_jp[n_board]} / {p_type} / {strat_info['position_advantage']})]** "
+        f"手札 `{h_str}` / ボード `{b_str}` → 役: **{hand_info['made_hand']}**（Tier

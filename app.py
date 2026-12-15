@@ -1,3 +1,4 @@
+import inspect
 import os
 import time
 from pathlib import Path
@@ -5,7 +6,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError
+from google.genai.errors import ClientError, ServerError
 
 import calc
 import postflop
@@ -38,22 +39,72 @@ RULES_TEXT = Path("rules.md").read_text(encoding="utf-8")
 
 SYSTEM_INSTRUCTION = f"""
 あなたはポーカー初心者向けのGTO簡易戦略コーチです。
-必ず提供された【ツール（最新のプリフロップ表・ポストフロップ判定・計算機）】と【簡易GTOルール表】だけを根拠にして回答してください。
+必ず提供された【Python判定結果】および【ツール・簡易GTOルール表】だけを根拠にして回答してください。
 エクスプロイト（相手の癖や傾向を読む調整）は一切提案しないでください。
 
 【回答のルール】
 1. 結論（推奨アクションと具体的なBB数やポット比サイズ）を最初に1行で伝える。
-2. プリフロップ（フロップが開く前）の質問は、必ず `lookup_preflop_action` ツールを呼び出すこと。ツールから返ってきた `action` が絶対的な正解であり、たとえ 32o や 72o のような弱い手であっても、ポーカーの一般常識で勝手にフォールド等へ書き換えてはならない。必ずツールの `action` と `recommended_size` をそのまま結論として答えること。
+2. プリフロップの判定結果が提示された場合、その `action` と `recommended_size` が絶対的な正解であり、たとえ弱い手であってもポーカーの一般常識で勝手に書き換えてはならない。
 3. マーク（スート）が指定されておらず結果が分かれる場合は、次の形式で箇条書きにする：
    - **同じマーク（スーテッド）の場合：** ○○
    - **違うマーク（オフスート）の場合：** ○○
-4. フロップ以降の質問では、必ず最初に `analyze_postflop_hand` を呼び出して現在の役・強さ（Tier 1〜5）・正確なドローアウツ数・ボードタイプを確定させる。その上で、ポット額・スタック・相手のベット額など数値が関わる場合は、暗算せず必ず `calculate_bet_and_spr` または `calculate_call_odds`（`outs` には `analyze_postflop_hand` で出た `primary_draw_outs` をそのまま入れる）を呼び出して結論を出す。
-5. 理由は専門用語（ポラライズ、レンジアドバンテージ、EV、MDFなど）をそのまま使わず、初心者にも分かる自然な日本語で2〜3行にまとめる。
-6. 質問に判断必須の情報（ポジション、手札、相手のポジション、ボード、ポット額など）が抜けている場合は、勝手に推測せず足りない情報だけを短く聞き返す。
+4. フロップ以降の自由質問では、必ず `analyze_postflop_full` を1回呼び出して役・Tier・アウツ・IP/OOP・SPR・オッズ・推奨アクションを一括確定させてから答えること（自分で暗算しない）。
+5. 理由は専門用語（ポラライズ、レンジアドバンテージ、EV、MDF、SPRなど）をそのまま使わず、初心者にも分かる自然な日本語で2〜3行にまとめる。
+6. 自由質問に判断必須の情報が抜けている場合のみ、足りない情報だけを短く聞き返す。
 
 ---
 {RULES_TEXT}
 """
+
+
+def _safe_preflop_lookup(hero_pos: str, hand: str, sit_code: str, villain_pos: str = "") -> dict:
+    """preflop.lookup_preflop_action の引数定義に合わせて安全に直接実行する。"""
+    sig = inspect.signature(preflop.lookup_preflop_action)
+    kwargs = {}
+    for name in sig.parameters:
+        if "hero" in name or name == "position":
+            kwargs[name] = hero_pos
+        elif "villain" in name or "opponent" in name:
+            kwargs[name] = villain_pos
+        elif "hand" in name or "card" in name:
+            kwargs[name] = hand
+        elif "sit" in name or "cat" in name or "spot" in name:
+            kwargs[name] = sit_code
+    return preflop.lookup_preflop_action(**kwargs)
+
+
+def _stream_gemini_text(contents_list: list, sys_inst: str):
+    """ツール不要の1往復呼び出しをストリーミングで出力するジェネレータ。"""
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    last_err = None
+    for model_name in models_to_try:
+        try:
+            stream = client.models.generate_content_stream(
+                model=model_name,
+                contents=contents_list,
+                config=types.GenerateContentConfig(
+                    system_instruction=sys_inst,
+                ),
+            )
+            for chunk in stream:
+                if chunk.text:
+                    yield chunk.text
+            return
+        except ServerError as e:
+            last_err = e
+            if "503" in str(e):
+                time.sleep(1.5)
+                continue
+            raise
+        except ClientError as e:
+            last_err = e
+            if "429" in str(e):
+                yield "⚠️ 現在アクセスが集中しています。数秒おいてもう一度お試しください。"
+                return
+            raise
+    if last_err:
+        yield "⚠️ 現在Google側のサーバーが混雑しています。数秒おいてもう一度送信してください。"
+
 
 # ============================================================
 # サイドバー：会話リセット ＆ 管理者ロック解除
@@ -105,45 +156,63 @@ mode = st.radio(
 )
 
 # ============================================================
-# モード1：チャット相談（状況入力UI ＋ 自由チャット欄）
+# モード1：チャット相談（高速ボタン入力UI ＋ 自由チャット欄）
 # ============================================================
 if mode == "💬 チャット相談":
     if "messages" not in st.session_state:
         st.session_state.messages = []
 
-    ui_prompt = None
+    ui_submitted_data = None
 
-    with st.expander("🃏 ハンド状況を入力して相談する（ボタン選択式）", expanded=True):
+    with st.expander("🃏 ハンド状況を入力して相談する（ボタン選択式・高速判定）", expanded=True):
         street = st.radio(
             "現在のストリート",
             ["プリフロップ", "フロップ", "ターン", "リバー"],
             horizontal=True,
         )
 
-        col_p1, col_p2 = st.columns(2)
-        with col_p1:
-            hero_pos = st.selectbox("自分のポジション", POS_LIST, index=3)
-        with col_p2:
-            eff_stack = st.number_input(
-                "有効スタック（BB）",
-                min_value=1.0,
-                max_value=500.0,
-                value=100.0 if street == "プリフロップ" else 97.5,
-                step=0.5,
-            )
+        # ポット種類と基本情報
+        if street == "プリフロップ":
+            col_p1, col_p2 = st.columns(2)
+            with col_p1:
+                hero_pos = st.selectbox("自分のポジション", POS_LIST, index=3)
+            with col_p2:
+                eff_stack = st.number_input("有効スタック（BB）", min_value=1.0, max_value=500.0, value=100.0, step=0.5)
+            pot_type = "SRP"
+        else:
+            col_p1, col_p2, col_p3 = st.columns(3)
+            with col_p1:
+                hero_pos = st.selectbox("自分のポジション", POS_LIST, index=3)
+            with col_p2:
+                pot_type_label = st.selectbox("ポットの種類", ["通常ポット（SRP）", "3betポット"])
+                pot_type = "3bet" if "3bet" in pot_type_label else "SRP"
+            with col_p3:
+                eff_stack = st.number_input(
+                    "有効スタック（BB）",
+                    min_value=1.0,
+                    max_value=500.0,
+                    value=97.5 if pot_type == "SRP" else 90.0,
+                    step=0.5,
+                )
 
+        # 自分の手札（スマホでも押しやすい2列×2段構成）
         st.markdown("**自分の手札**")
-        hc1, hc2, hc3, hc4 = st.columns(4)
-        h1_r = hc1.selectbox("1枚目 数字", RANKS_LIST, index=0, key="h1_r")
-        h1_s = hc2.selectbox("1枚目 マーク", SUITS_LIST, index=0, key="h1_s")
-        h2_r = hc3.selectbox("2枚目 数字", RANKS_LIST, index=1, key="h2_r")
-        h2_s = hc4.selectbox("2枚目 マーク", SUITS_LIST, index=0, key="h2_s")
+        hc1, hc2 = st.columns(2)
+        with hc1:
+            c1_a, c1_b = st.columns(2)
+            h1_r = c1_a.selectbox("1枚目 数字", RANKS_LIST, index=0, key="h1_r")
+            h1_s = c1_b.selectbox("1枚目 マーク", SUITS_LIST, index=0, key="h1_s")
+        with hc2:
+            c2_a, c2_b = st.columns(2)
+            h2_r = c2_a.selectbox("2枚目 数字", RANKS_LIST, index=1, key="h2_r")
+            h2_s = c2_b.selectbox("2枚目 マーク", SUITS_LIST, index=0, key="h2_s")
         hero_card1 = f"{h1_r}{h1_s}"
         hero_card2 = f"{h2_r}{h2_s}"
 
         board_cards: list[str] = []
-        valid_situation = True
         situation_text = ""
+        pf_params = {}
+        post_params = {}
 
         if street == "プリフロップ":
             st.markdown("**プリフロップの状況**")
@@ -161,56 +230,63 @@ if mode == "💬 チャット相談":
             pf_sit = st.selectbox("シチュエーション", sit_options)
 
             if "RFI）" in pf_sit and "vs" not in pf_sit:
-                situation_text = (
-                    f"ストリート: プリフロップ / 状況: 誰もレイズしていない（RFI） / "
-                    f"自分のポジション: {hero_pos} / 有効スタック: {eff_stack}BB / "
-                    f"自分の手札: {hero_card1} {hero_card2}"
-                )
+                villain_pos = ""
+                sit_code = "rfi"
+                situation_text = f"プリフロップ / RFI / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
             elif "vs RFI" in pf_sit:
                 valid_villains = POS_LIST[:hero_idx]
                 villain_pos = st.selectbox("オープンした相手のポジション", valid_villains)
-                situation_text = (
-                    f"ストリート: プリフロップ / 状況: {villain_pos}のオープンレイズに対する対応（vs RFI） / "
-                    f"自分のポジション: {hero_pos} / 相手のポジション: {villain_pos} / "
-                    f"有効スタック: {eff_stack}BB / 自分の手札: {hero_card1} {hero_card2}"
-                )
+                sit_code = "vs_rfi"
+                situation_text = f"プリフロップ / vs {villain_pos}オープン / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
             elif "vs 3bet" in pf_sit:
                 valid_villains = POS_LIST[hero_idx + 1 :]
                 villain_pos = st.selectbox("3betしてきた相手のポジション", valid_villains)
-                situation_text = (
-                    f"ストリート: プリフロップ / 状況: 自分のオープンに{villain_pos}から3betされた（vs 3bet） / "
-                    f"自分のポジション: {hero_pos} / 相手のポジション: {villain_pos} / "
-                    f"有効スタック: {eff_stack}BB / 自分の手札: {hero_card1} {hero_card2}"
-                )
+                sit_code = "vs_3bet"
+                situation_text = f"プリフロップ / vs {villain_pos} 3bet / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
             else:
                 valid_villains = [p for p in POS_LIST if p != hero_pos]
                 villain_pos = st.selectbox("4betしてきた相手のポジション", valid_villains)
-                situation_text = (
-                    f"ストリート: プリフロップ / 状況: 自分の3betに{villain_pos}から4betされた（vs 4bet） / "
-                    f"自分のポジション: {hero_pos} / 相手のポジション: {villain_pos} / "
-                    f"有効スタック: {eff_stack}BB / 自分の手札: {hero_card1} {hero_card2}"
-                )
+                sit_code = "vs_4bet"
+                situation_text = f"プリフロップ / vs {villain_pos} 4bet / 自分: {hero_pos} / 手札: {hero_card1} {hero_card2} / スタック: {eff_stack}BB"
+
+            pf_params = {
+                "hero_pos": hero_pos,
+                "hand": f"{hero_card1} {hero_card2}",
+                "sit_code": sit_code,
+                "villain_pos": villain_pos,
+            }
 
         else:
+            # ポストフロップ（スマホでも押しやすい3列構成）
             st.markdown("**ボードカード**")
-            fc1, fc2, fc3, fc4, fc5, fc6 = st.columns(6)
-            f1_r = fc1.selectbox("フロップ1 数字", RANKS_LIST, index=1, key="f1_r")
-            f1_s = fc2.selectbox("フロップ1 マーク", SUITS_LIST, index=2, key="f1_s")
-            f2_r = fc3.selectbox("フロップ2 数字", RANKS_LIST, index=6, key="f2_r")
-            f2_s = fc4.selectbox("フロップ2 マーク", SUITS_LIST, index=3, key="f2_s")
-            f3_r = fc5.selectbox("フロップ3 数字", RANKS_LIST, index=11, key="f3_r")
-            f3_s = fc6.selectbox("フロップ3 マーク", SUITS_LIST, index=1, key="f3_s")
+            fc1, fc2, fc3 = st.columns(3)
+            with fc1:
+                b1_a, b1_b = st.columns(2)
+                f1_r = b1_a.selectbox("F1 数字", RANKS_LIST, index=1, key="f1_r")
+                f1_s = b1_b.selectbox("F1 マーク", SUITS_LIST, index=2, key="f1_s")
+            with fc2:
+                b2_a, b2_b = st.columns(2)
+                f2_r = b2_a.selectbox("F2 数字", RANKS_LIST, index=6, key="f2_r")
+                f2_s = b2_b.selectbox("F2 マーク", SUITS_LIST, index=3, key="f2_s")
+            with fc3:
+                b3_a, b3_b = st.columns(2)
+                f3_r = b3_a.selectbox("F3 数字", RANKS_LIST, index=11, key="f3_r")
+                f3_s = b3_b.selectbox("F3 マーク", SUITS_LIST, index=1, key="f3_s")
             board_cards.extend([f"{f1_r}{f1_s}", f"{f2_r}{f2_s}", f"{f3_r}{f3_s}"])
 
             if street in ("ターン", "リバー"):
-                tr1, tr2, tr3, tr4 = st.columns(4)
-                t_r = tr1.selectbox("ターン 数字", RANKS_LIST, index=8, key="t_r")
-                t_s = tr2.selectbox("ターン マーク", SUITS_LIST, index=0, key="t_s")
-                board_cards.append(f"{t_r}{t_s}")
+                tr1, tr2 = st.columns(2)
+                with tr1:
+                    t_a, t_b = st.columns(2)
+                    t_r = t_a.selectbox("ターン 数字", RANKS_LIST, index=8, key="t_r")
+                    t_s = t_b.selectbox("ターン マーク", SUITS_LIST, index=0, key="t_s")
+                    board_cards.append(f"{t_r}{t_s}")
                 if street == "リバー":
-                    rv_r = tr3.selectbox("リバー 数字", RANKS_LIST, index=12, key="rv_r")
-                    rv_s = tr4.selectbox("リバー マーク", SUITS_LIST, index=2, key="rv_s")
-                    board_cards.append(f"{rv_r}{rv_s}")
+                    with tr2:
+                        r_a, r_b = st.columns(2)
+                        rv_r = r_a.selectbox("リバー 数字", RANKS_LIST, index=12, key="rv_r")
+                        rv_s = r_b.selectbox("リバー マーク", SUITS_LIST, index=2, key="rv_s")
+                        board_cards.append(f"{rv_r}{rv_s}")
 
             st.markdown("**ポットとアクション状況**")
             pc1, pc2, pc3 = st.columns(3)
@@ -218,38 +294,54 @@ if mode == "💬 チャット相談":
                 valid_villains = [p for p in POS_LIST if p != hero_pos]
                 villain_pos = st.selectbox("相手のポジション", valid_villains, index=len(valid_villains) - 1)
             with pc2:
-                pot_bb = st.number_input("現在のポット額（BB）", min_value=0.5, max_value=500.0, value=6.5, step=0.5)
+                default_pot = 6.5 if pot_type == "SRP" else 20.5
+                pot_bb = st.number_input("現在のポット額（BB）", min_value=0.5, max_value=500.0, value=default_pot, step=0.5)
             with pc3:
-                is_aggressor = st.selectbox(
+                aggressor_label = st.selectbox(
                     "プリフロップの主導権",
-                    ["自分がオリジナルレイザー（最後にレイズ）", "自分がコール側（ディフェンス）"],
+                    ["自分がオリジナルレイザー", "自分がコール側（ディフェンス）"],
                 )
+                is_aggressor = "オリジナル" in aggressor_label
 
             ac1, ac2 = st.columns(2)
             with ac1:
                 villain_act = st.radio(
                     "相手の直前のアクション",
-                    ["チェック（または自分が先にアクション）", "ベットしてきた"],
+                    ["チェック（または自分が先手）", "ベットしてきた"],
                     horizontal=True,
                 )
             villain_bet_bb = 0.0
             with ac2:
                 if villain_act == "ベットしてきた":
                     villain_bet_bb = st.number_input(
-                        "相手のベット額（BB）", min_value=0.5, max_value=500.0, value=2.2, step=0.5
+                        "相手のベット額（BB）",
+                        min_value=0.5,
+                        max_value=500.0,
+                        value=round(pot_bb * 0.33, 1),
+                        step=0.5,
                     )
 
             act_desc = (
-                f"相手が {villain_bet_bb}BB ベットしてきた（元ポット {pot_bb}BB）"
+                f"相手が {villain_bet_bb}BB ベット（元ポット {pot_bb}BB）"
                 if villain_act == "ベットしてきた"
-                else "相手はチェック（自分がベットするかチェックするかの判断）"
+                else f"相手チェック（ポット {pot_bb}BB）"
             )
             situation_text = (
-                f"ストリート: {street} / 自分のポジション: {hero_pos} / 相手のポジション: {villain_pos} / "
-                f"経緯: {is_aggressor} / 有効スタック: {eff_stack}BB / 現在ポット: {pot_bb}BB / "
-                f"自分の手札: {hero_card1} {hero_card2} / ボード: {' '.join(board_cards)} / "
-                f"アクション状況: {act_desc}"
+                f"{street}（{pot_type}） / 自分: {hero_pos} vs 相手: {villain_pos}（{aggressor_label}） / "
+                f"手札: {hero_card1} {hero_card2} / ボード: {' '.join(board_cards)} / "
+                f"スタック: {eff_stack}BB / {act_desc}"
             )
+            post_params = {
+                "hero_hand": f"{hero_card1} {hero_card2}",
+                "board": " ".join(board_cards),
+                "hero_position": hero_pos,
+                "villain_position": villain_pos,
+                "pot_type": pot_type,
+                "is_aggressor": is_aggressor,
+                "pot_bb": pot_bb,
+                "eff_stack_bb": eff_stack,
+                "villain_bet_bb": villain_bet_bb,
+            }
 
         all_cards = [hero_card1, hero_card2] + board_cards
         has_duplicate = len(set(all_cards)) != len(all_cards)
@@ -263,11 +355,17 @@ if mode == "💬 チャット相談":
         if submitted:
             if has_duplicate:
                 st.error("⚠️ 同じカード（数字とマークの組み合わせ）が重複しています。別のカードに変更してください。")
-            elif valid_situation:
+            else:
                 if reset_before_send:
                     st.session_state.messages = []
-                ui_prompt = f"【状況入力】{situation_text}\n最適なアクションとサイズを教えてください。"
+                ui_submitted_data = {
+                    "street": street,
+                    "situation_text": situation_text,
+                    "pf_params": pf_params,
+                    "post_params": post_params,
+                }
 
+    # これまでのチャット履歴を表示
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -276,13 +374,64 @@ if mode == "💬 チャット相談":
                     for item in msg["logs"]:
                         st.markdown(f"- {item}")
 
-    chat_prompt = st.chat_input("追加の質問や自由入力（例：相手がコールしてターンに2♠が落ちたら？）")
-    prompt = ui_prompt or chat_prompt
-
-    if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt})
+    # --------------------------------------------------------
+    # 処理ルートA：ボタン入力パネルからの高速実行（1往復＋ストリーミング）
+    # --------------------------------------------------------
+    if ui_submitted_data is not None:
+        user_display = f"【状況入力】{ui_submitted_data['situation_text']}"
+        st.session_state.messages.append({"role": "user", "content": user_display})
         with st.chat_message("user"):
-            st.markdown(prompt)
+            st.markdown(user_display)
+
+        preflop.last_lookups.clear()
+        postflop.last_analyses.clear()
+        calc.last_calculations.clear()
+
+        if ui_submitted_data["street"] == "プリフロップ":
+            py_result = _safe_preflop_lookup(**ui_submitted_data["pf_params"])
+        else:
+            py_result = postflop.analyze_postflop_full(**ui_submitted_data["post_params"])
+
+        logs_used = (
+            list(preflop.last_lookups)
+            + list(postflop.last_analyses)
+            + list(calc.last_calculations)
+        )
+
+        # 過去の会話文脈があれば引き継ぎ、最後は確定したPython判定結果を渡す
+        history = [
+            types.Content(
+                role="model" if m["role"] == "assistant" else "user",
+                parts=[types.Part.from_text(text=m["content"])],
+            )
+            for m in st.session_state.messages[:-1]
+        ]
+        grounded_prompt = (
+            f"{user_display}\n\n"
+            f"【Pythonエンジンによる確定判定結果】\n{py_result}\n\n"
+            "上記の確定判定結果の結論・数値・サイズを一切変えずに、初心者にも分かりやすく1行目の結論と2〜3行の理由で回答してください。"
+        )
+        history.append(types.Content(role="user", parts=[types.Part.from_text(text=grounded_prompt)]))
+
+        with st.chat_message("assistant"):
+            reply = st.write_stream(_stream_gemini_text(history, SYSTEM_INSTRUCTION))
+            if logs_used:
+                with st.expander("Python判定・計算の実行結果（検算用）"):
+                    for item in logs_used:
+                        st.markdown(f"- {item}")
+
+        st.session_state.messages.append(
+            {"role": "assistant", "content": reply, "logs": logs_used}
+        )
+
+    # --------------------------------------------------------
+    # 処理ルートB：下部の自由入力欄からの追加質問（統合ツール実行）
+    # --------------------------------------------------------
+    chat_prompt = st.chat_input("追加の質問や自由入力（例：相手がコールしてターンに2♠が落ちたら？）")
+    if chat_prompt:
+        st.session_state.messages.append({"role": "user", "content": chat_prompt})
+        with st.chat_message("user"):
+            st.markdown(chat_prompt)
 
         history = [
             types.Content(
@@ -292,10 +441,10 @@ if mode == "💬 チャット相談":
             for m in st.session_state.messages
         ]
 
-        models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+        models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
         reply = None
 
-        with st.spinner("レンジ表・役判定・確率を計算中..."):
+        with st.spinner("状況を確認＆統合計算中..."):
             for model_name in models_to_try:
                 try:
                     preflop.last_lookups.clear()
@@ -309,9 +458,7 @@ if mode == "💬 チャット相談":
                             system_instruction=SYSTEM_INSTRUCTION,
                             tools=[
                                 preflop.lookup_preflop_action,
-                                postflop.analyze_postflop_hand,
-                                calc.calculate_bet_and_spr,
-                                calc.calculate_call_odds,
+                                postflop.analyze_postflop_full,
                             ],
                         ),
                     )
@@ -319,8 +466,13 @@ if mode == "💬 チャット相談":
                     break
                 except ServerError as e:
                     if "503" in str(e):
-                        time.sleep(2)
+                        time.sleep(1.5)
                         continue
+                    raise
+                except ClientError as e:
+                    if "429" in str(e):
+                        reply = "⚠️ 現在アクセスが集中しています。数秒おいてもう一度お試しください。"
+                        break
                     raise
 
         if reply is None:
